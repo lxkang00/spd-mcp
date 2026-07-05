@@ -59,11 +59,45 @@ TRACK_MODES = [0, 1, 2]  # 0=Independent, 1=Series, 2=Parallel
 # ── Validation ───────────────────────────────────────────────────────────────
 
 def _validate_host(host: str) -> str:
+    """Basic host validation. Note: instruments are typically on private subnets
+    (192.168.x.x), so we intentionally do NOT block RFC 1918 addresses."""
     if not host or len(host) > 253:
         raise ValueError("Invalid host")
     if host.startswith("http://") or host.startswith("https://"):
         raise ValueError("Host should be IP or hostname, not URL")
     return host
+
+
+def _validate_addr(val: str, label: str = "address") -> str:
+    """Reject SCPI delimiters and non-address characters in IP/mask/gateway fields."""
+    if not val or ";" in val:
+        raise ValueError(f"Invalid {label}: contains forbidden characters")
+    for c in "\n\r\t\x00":
+        if c in val:
+            raise ValueError(f"Invalid {label}: contains control characters")
+    if len(val) > 45:  # max IPv6 length
+        raise ValueError(f"Invalid {label}: too long")
+    return val
+
+
+def _validate_voltage(ch: str, v: float) -> float:
+    """Validate voltage range for channel."""
+    if ch in ("CH1", "CH2"):
+        if not (0.0 <= v <= 32.0):
+            raise ValueError(f"{ch} voltage {v}V out of range (0-32V)")
+    elif ch == "CH3":
+        # CH3 only accepts 2.5, 3.3, or 5.0
+        valid = {2.5, 3.3, 5.0}
+        if not any(abs(v - ref) < 0.01 for ref in valid):
+            raise ValueError(f"CH3 voltage {v}V invalid — must be 2.5, 3.3, or 5.0")
+    return v
+
+
+def _validate_current(ch: str, c: float) -> float:
+    """Validate current limit range."""
+    if ch in ("CH1", "CH2") and not (0.0 <= c <= 3.2):
+        raise ValueError(f"{ch} current {c}A out of range (0-3.2A)")
+    return c
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -438,11 +472,6 @@ def h_get_id(args: dict[str, Any]) -> str:
 
 # ── Output ──────────────────────────────────────────────────────────────────
 
-def _format_channel(ch: str) -> str:
-    """Map CH1/CH2/CH3 to the SCPI prefix."""
-    return ch  # e.g. "CH1", "CH2", "CH3"
-
-
 def h_set_output(args: dict[str, Any]) -> str:
     ch = args["channel"]
     val = "ON" if args["state"] else "OFF"
@@ -464,12 +493,14 @@ def h_configure_channel(args: dict[str, Any]) -> str:
     lines: list[str] = []
 
     if "voltage" in args:
-        conn.send(f"{ch}:VOLTage {args['voltage']}")
-        lines.append(f"  Voltage: {args['voltage']} V")
+        v = _validate_voltage(ch, args["voltage"])
+        conn.send(f"{ch}:VOLTage {v}")
+        lines.append(f"  Voltage: {v} V")
     if "current" in args:
         if ch != "CH3":
-            conn.send(f"{ch}:CURRent {args['current']}")
-            lines.append(f"  Current Limit: {args['current']} A")
+            c = _validate_current(ch, args["current"])
+            conn.send(f"{ch}:CURRent {c}")
+            lines.append(f"  Current Limit: {c} A")
         else:
             lines.append("  CH3 current is fixed at 3.2A (cannot be set)")
 
@@ -598,15 +629,11 @@ def h_configure_network(args: dict[str, Any]) -> str:
         val = "ON" if args["dhcp"] else "OFF"
         conn.send(f"DHCP {val}")
         lines.append(f"DHCP: {val}")
-    if "ip" in args:
-        conn.send(f"IPaddr {args['ip']}")
-        lines.append(f"IP: {args['ip']}")
-    if "mask" in args:
-        conn.send(f"MASKaddr {args['mask']}")
-        lines.append(f"Mask: {args['mask']}")
-    if "gateway" in args:
-        conn.send(f"GATEaddr {args['gateway']}")
-        lines.append(f"Gateway: {args['gateway']}")
+    for key, cmd in [("ip", "IPaddr"), ("mask", "MASKaddr"), ("gateway", "GATEaddr")]:
+        if key in args:
+            v = _validate_addr(str(args[key]), key)
+            conn.send(f"{cmd} {v}")
+            lines.append(f"{key}: {v}")
     return "Network:\n" + "\n".join(f"  - {l}" for l in lines)
 
 
